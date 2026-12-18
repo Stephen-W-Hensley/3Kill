@@ -1,0 +1,147 @@
+name: Update YouTube Videos
+
+on:
+  schedule:
+    - cron: '0 12 * * *' # Runs daily at 12:00 UTC (6:00 AM CST / 7:00 AM CDT)
+  workflow_dispatch: # Allows manual runs from the Actions tab
+
+permissions:
+  contents: write
+
+jobs:
+  update-videos:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch YouTube RSS and update videos.json
+        run: |
+          python3 - << 'PYEOF'
+          import json
+          import os
+          import sys
+          import urllib.request
+          import xml.etree.ElementTree as ET
+
+          CHANNEL_ID = "UCGauqeqs8qylTfHzA8jMefw"
+          RSS_URL = f"https://www.youtube.com/feeds/videos.xml?channel_id={CHANNEL_ID}"
+          VIDEOS_FILE = "videos.json"
+
+          NS = {
+              "atom": "http://www.w3.org/2005/Atom",
+              "yt": "http://www.youtube.com/xml/schemas/2015",
+          }
+
+          # Load existing videos.json (preserve all curated metadata)
+          existing = []
+          if os.path.exists(VIDEOS_FILE):
+              with open(VIDEOS_FILE, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+                  if isinstance(data, list):
+                      existing = data
+
+          by_id = {}
+          for item in existing:
+              vid = item.get("videoId") or item.get("id")
+              if not vid:
+                  continue
+              by_id[vid] = {
+                  "videoId": vid,
+                  "title": item.get("title", ""),
+                  "album": item.get("album", "3 Kill-A-Hurts"),
+                  "genre": item.get("genre", "Latest"),
+                  "duration": item.get("duration", ""),
+                  "published": item.get("published", ""),
+                  "url": item.get("url") or f"https://www.youtube.com/watch?v={vid}",
+                  "isAutoFetched": bool(item.get("isAutoFetched", False)),
+              }
+
+          # Fetch the public YouTube Atom RSS feed
+          req = urllib.request.Request(
+              RSS_URL,
+              headers={"User-Agent": "3Kill-A-Hurts-GitHub-Pages-Updater/1.0"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  xml_bytes = resp.read()
+          except Exception as exc:
+              print(f"Error fetching RSS feed: {exc}", file=sys.stderr)
+              sys.exit(1)
+
+          root = ET.fromstring(xml_bytes)
+          new_entries = []
+
+          for entry in root.findall("atom:entry", NS):
+              vid_el = entry.find("yt:videoId", NS)
+              title_el = entry.find("atom:title", NS)
+              pub_el = entry.find("atom:published", NS)
+              link_el = entry.find("atom:link[@rel='alternate']", NS)
+
+              if vid_el is None or not vid_el.text:
+                  continue
+
+              vid = vid_el.text.strip()
+              title = title_el.text.strip() if title_el is not None and title_el.text else "Untitled Video"
+              published = pub_el.text.strip() if pub_el is not None and pub_el.text else ""
+              url = (
+                  link_el.attrib.get("href", "").strip()
+                  if link_el is not None
+                  else f"https://www.youtube.com/watch?v={vid}"
+              ) or f"https://www.youtube.com/watch?v={vid}"
+
+              if vid in by_id:
+                  # Fill in missing published date without overwriting curated metadata
+                  if published and not by_id[vid].get("published"):
+                      by_id[vid]["published"] = published
+              else:
+                  new_entries.append({
+                      "videoId": vid,
+                      "title": title,
+                      "album": "Latest Release",
+                      "genre": "Latest",
+                      "duration": "",
+                      "published": published,
+                      "url": url,
+                      "isAutoFetched": True,
+                  })
+
+          # Sort newly discovered videos newest-first by published ISO date
+          new_entries.sort(key=lambda x: x.get("published", ""), reverse=True)
+
+          existing_auto = [v for v in by_id.values() if v.get("isAutoFetched")]
+          existing_auto.sort(key=lambda x: x.get("published", ""), reverse=True)
+          existing_curated = [v for v in by_id.values() if not v.get("isAutoFetched")]
+
+          merged = new_entries + existing_auto + existing_curated
+          new_content = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
+
+          old_content = ""
+          if os.path.exists(VIDEOS_FILE):
+              with open(VIDEOS_FILE, "r", encoding="utf-8") as f:
+                  old_content = f.read()
+
+          if new_content != old_content:
+              with open(VIDEOS_FILE, "w", encoding="utf-8") as f:
+                  f.write(new_content)
+              print(f"Updated {VIDEOS_FILE}: added {len(new_entries)} new video(s) (total {len(merged)}).")
+          else:
+              print(f"No changes to {VIDEOS_FILE} ({len(merged)} total video(s)).")
+          PYEOF
+
+      - name: Commit and push if videos.json changed
+        run: |
+          if [ -n "$(git status --porcelain videos.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add videos.json
+            git commit -m "chore: auto-update videos.json from YouTube RSS"
+            git push
+          else
+            echo "videos.json is already up to date; skipping commit."
+          fi
